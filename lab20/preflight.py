@@ -168,8 +168,53 @@ def verify_pilot(out_dir: str | Path, expected_tasks: int = 3) -> list[str]:
         (report the offending task_id/trial/attempt);
       * no record ended with an environment problem: status 'error' or termination_reason 'infra_error'.
     """
-    # TODO(Pre-flight 3 – pilot check): implement the pilot checks listed in the docstring
-    raise NotImplementedError("TODO(Pre-flight 3 – pilot check)")
+    out_path = Path(out_dir) / "results.jsonl"
+    if not out_path.is_file():
+        return [f"missing {out_path.name}"]
+    recs = read_jsonl(out_path)
+    problems: list[str] = []
+    distinct_tasks = {r.get("task_id") for r in recs if isinstance(r.get("task_id"), str)}
+    if len(distinct_tasks) != expected_tasks:
+        problems.append(f"expected {expected_tasks} distinct task_ids, found {len(distinct_tasks)}")
+    fresh = fresh_db_hash()
+
+    def _is_int(x) -> bool:
+        return isinstance(x, int) and not isinstance(x, bool)
+
+    def _matches_type(val, typ) -> bool:
+        if typ is int:
+            return _is_int(val)
+        if isinstance(typ, tuple) and int in typ:
+            return isinstance(val, typ) and not isinstance(val, bool)
+        return isinstance(val, typ)
+
+    for idx, r in enumerate(recs):
+        tag = f"{r.get('task_id', f'row#{idx}')} (trial={r.get('trial')}, attempt={r.get('attempt')})"
+        for field, typ in PILOT_REQUIRED.items():
+            if field not in r:
+                problems.append(f"{tag}: missing required field '{field}'")
+            elif not _matches_type(r[field], typ):
+                problems.append(f"{tag}: field '{field}' has wrong type {type(r[field]).__name__}")
+        if r.get("status") not in {"pass", "fail", "error"}:
+            problems.append(f"{tag}: invalid status {r.get('status')!r}")
+        at = r.get("agent_tokens")
+        if isinstance(at, dict):
+            for k in ("input", "cached_input", "output"):
+                if k not in at or not _is_int(at[k]):
+                    problems.append(f"{tag}: agent_tokens.{k} missing or not int")
+        st = r.get("sim_tokens")
+        if isinstance(st, dict):
+            for k in ("input", "output"):
+                if k not in st or not _is_int(st[k]):
+                    problems.append(f"{tag}: sim_tokens.{k} missing or not int")
+        if r.get("initial_db_hash") != fresh:
+            problems.append(f"{tag}: dirty initial_db_hash ({r.get('initial_db_hash')!r} != {fresh!r})")
+        if r.get("status") == "error" or r.get("termination_reason") == "infra_error":
+            problems.append(
+                f"{tag}: environment problem (status={r.get('status')!r}, "
+                f"termination_reason={r.get('termination_reason')!r})"
+            )
+    return problems
 
 
 def should_fallback(health_events: list[dict], spent_usd: float, budget_usd: float,
@@ -184,5 +229,36 @@ def should_fallback(health_events: list[dict], spent_usd: float, budget_usd: flo
     Return (decision, reason) where reason is a short English sentence that mentions the longest streak in
     minutes (1 decimal) or the budget figures.
     """
-    # TODO(Pre-flight 4 – fallback rule): decide whether to switch to BFCL multi-turn
-    raise NotImplementedError("TODO(Pre-flight 4 – fallback rule)")
+    sorted_events = sorted(health_events, key=lambda e: datetime.fromisoformat(e["ts"]))
+    longest_min = 0.0
+    streak_start: datetime | None = None
+    streak_last: datetime | None = None
+    for ev in sorted_events:
+        ts = datetime.fromisoformat(ev["ts"])
+        if not ev.get("ok", False):
+            if streak_start is None:
+                streak_start = ts
+            streak_last = ts
+            dur = (streak_last - streak_start).total_seconds() / 60.0
+            if dur > longest_min:
+                longest_min = dur
+        else:
+            streak_start = None
+            streak_last = None
+
+    if spent_usd > budget_usd:
+        return (
+            True,
+            f"Budget exceeded: spent ${spent_usd:.2f} > budget ${budget_usd:.2f} "
+            f"(longest simulator failure streak {longest_min:.1f} min).",
+        )
+    if longest_min > window_min:
+        return (
+            True,
+            f"Simulator API failed continuously for {longest_min:.1f} min (> {window_min:.1f} min threshold).",
+        )
+    return (
+        False,
+        f"Stay on tau2-bench-retail: longest continuous simulator outage was {longest_min:.1f} min "
+        f"(<= {window_min:.1f} min) and spend ${spent_usd:.2f} <= budget ${budget_usd:.2f}.",
+    )
